@@ -53,13 +53,17 @@ def plot_dot_grid(
     title_fn(field) -> str
     ylabel_fn(field) -> str
     err_fn(group, example, strategy, field) -> float | None
-        Uncertainty (SEM) drawn as a vertical error bar on each point.
+        Optional dispersion (±1 SD) drawn as a vertical error bar on each point.
+        Pass None (default) to keep dot-plots clean without error bars.
     """
 
     def draw_panel(ax, field):
         base_val = baseline_fn(field) if baseline_fn else None
         if base_val is not None:
             st.draw_baseline(ax, base_val, log_scale=log_scale)
+
+        y_lim = y_lim_fn(field) if y_lim_fn else None
+        y_ticks = y_ticks_fn(field) if y_ticks_fn else None
 
         for grp_idx, g in enumerate(st.GROUPS):
             if grp_idx > 0:
@@ -96,15 +100,14 @@ def plot_dot_grid(
                     size = (110 if is_below else 80) * scale
                     err = err_fn(g, ex, strat, field) if err_fn else None
                     if err:
-                        lower = min(err, 0.95 * plot_val) if log_scale else err
-                        ax.errorbar(x_pos, plot_val, yerr=[[lower], [err]], fmt='none',
+                        lower = min(err, 0.95 * plot_val) if log_scale else min(err, max(plot_val, 0.0))
+                        upper = min(err, max(y_lim[1] - plot_val, 0.0)) if (y_lim and not log_scale) else err
+                        ax.errorbar(x_pos, plot_val, yerr=[[lower], [upper]], fmt='none',
                                     ecolor=colors[strat], elinewidth=1.3, capsize=3,
                                     capthick=1.3, alpha=0.9, zorder=3)
                     ax.scatter(x_pos, plot_val, color=colors[strat], marker=markers[strat],
                                 s=size, edgecolors=edgecolor, linewidth=lw, zorder=4)
 
-        y_lim = y_lim_fn(field) if y_lim_fn else None
-        y_ticks = y_ticks_fn(field) if y_ticks_fn else None
         st.style_dot_axis(ax, ylabel_fn(field), title_fn(field), log_scale=log_scale,
                            y_lim=y_lim, y_ticks=y_ticks)
 
@@ -115,7 +118,7 @@ def plot_dot_grid(
         import matplotlib.lines as _ml
         all_legend_handles.append(_ml.Line2D([], [], color='#444444', marker='|', linestyle='none',
                                              markersize=12, markeredgewidth=1.5,
-                                             label='Error bar: ±1 SEM'))
+                                             label='Error bar: ±1 SD'))
 
     # ---- combined panel ----
     rows, cols = grid_shape

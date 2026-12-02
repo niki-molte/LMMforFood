@@ -3,8 +3,7 @@ runners.py
 ==========
 Evaluation orchestration: reads the predictions, computes the metrics
 (via Nutrition5kEvaluator), manages the CSV/JSON cache and calls the
-charts in plots.py. Contains ONLY the pipelines that feed few-shot charts
-(no per-model bar chart evaluation).
+charts in plots.py.
 """
 import os
 import csv
@@ -15,14 +14,6 @@ from .evaluator import Nutrition5kEvaluator
 from .data_utils import parse_model_name
 from . import plots
 
-import re
-
-import os
-import json
-
-import os
-import json
-
 
 def _is_twostep_file(filename):
     """Pure Two-Step file (hybrid variants are NOT included: they have no Optuna scalars)."""
@@ -30,10 +21,10 @@ def _is_twostep_file(filename):
     return "twostep" in low and "hybrid" not in low
 
 
-def _entry_has_sem(entry):
-    """True if a cached result already contains the uncertainty (SEM) values."""
+def _entry_has_sd(entry):
+    """True if a cached result already contains the dispersion (sample SD) values."""
     try:
-        return "mass_MAE_sem" in entry["macro"]["overall"]
+        return "mass_MAE_sd" in entry["macro"]["overall"]
     except (KeyError, TypeError):
         return False
 
@@ -41,19 +32,17 @@ def _entry_has_sem(entry):
 NLP_KEYS = ["P", "R", "F1", "IoU"]
 
 
-def _csv_has_sem(path):
-    """True if the CSV cache already has the *_sem columns (otherwise it is recomputed)."""
+def _csv_has_sd(path):
+    """True if the CSV cache already has the *_sd columns (otherwise it is recomputed)."""
     with open(path, 'r', encoding='utf-8') as f:
         header = next(csv.reader(f), [])
-    return any(c.endswith("_sem") for c in header)
+    return any(c.endswith("_sd") for c in header)
 
 
-def _sem_fieldnames(prefix_nlp=True):
+def _sd_fieldnames(prefix_nlp=True):
     names = []
-    for std_key in ["Non-Standardized", "Standardized"]:
-        names += [f"nlp_{std_key}_{k}_sem" for k in NLP_KEYS]
     for m_key in ["overall", "exact_match"]:
-        names += [f"macro_{m_key}_{fn}_{metric}_sem" for fn in st.MACRO_FIELDS for metric in ["MAE", "MAE_%"]]
+        names += [f"macro_{m_key}_{fn}_{metric}_sd" for fn in st.MACRO_FIELDS for metric in ["MAE", "MAE_%"]]
     return names
 
 
@@ -140,6 +129,19 @@ def _load_optuna_scalars_for_model(folder, filename, strategy):
     return None, summary_path
 
 
+def _variant_label_for_file(prefix, v_type):
+    """Map (example prefix, parsed variant type) to the canonical few-shot variant key."""
+    if "v2hybrid" in v_type.lower() or "Hybrid v2" in v_type:
+        return f"{prefix} (Hybrid v2)"
+    if "Hybrid" in v_type:
+        return f"{prefix} (Hybrid v1)"
+    if "Two-Step" in v_type:
+        return f"{prefix} (Two-Step)"
+    if "yolo" in v_type.lower():
+        return f"{prefix} (YOLO)"
+    return f"{prefix} (Standard)"
+
+
 # ---------------------------------------------------------------------------
 # 1) Few-shot learning (NLP + Macro), 1/5/10 examples
 # ---------------------------------------------------------------------------
@@ -166,8 +168,8 @@ def evaluate_few_shot_learning(resources, threshold,
     def load_fs_csv(path):
         if not os.path.exists(path):
             return False
-        if not _csv_has_sem(path):
-            print(f"[INFO] {path} has no uncertainty columns: everything will be re-evaluated.")
+        if not _csv_has_sd(path):
+            print(f"[INFO] {path} has no macro *_sd columns: everything will be re-evaluated.")
             return False
         with open(path, 'r', encoding='utf-8') as f:
             for row in csv.DictReader(f):
@@ -175,15 +177,15 @@ def evaluate_few_shot_learning(resources, threshold,
                 if g in all_results:
                     all_results[g][v] = {
                         "nlp": {
-                            sk: {**{k: float(row[f"nlp_{sk}_{k}"]) for k in NLP_KEYS},
-                                 **{f"{k}_sem": float(row[f"nlp_{sk}_{k}_sem"]) for k in NLP_KEYS}}
+                            sk: {k: float(row[f"nlp_{sk}_{k}"]) for k in NLP_KEYS}
                             for sk in ["Non-Standardized", "Standardized"]
                         },
                         "macro": {
                             m: {**{f"{fn}_{metric}": float(row[f"macro_{m}_{fn}_{metric}"])
                                    for fn in st.MACRO_FIELDS for metric in ["MAE", "MAE_%"]},
-                                **{f"{fn}_{metric}_sem": float(row[f"macro_{m}_{fn}_{metric}_sem"])
-                                   for fn in st.MACRO_FIELDS for metric in ["MAE", "MAE_%"]}}
+                                **{f"{fn}_{metric}_sd": float(row[f"macro_{m}_{fn}_{metric}_sd"])
+                                   for fn in st.MACRO_FIELDS for metric in ["MAE", "MAE_%"]
+                                   if row.get(f"macro_{m}_{fn}_{metric}_sd")}}
                             for m in ["overall", "exact_match"]
                         }
                     }
@@ -206,16 +208,7 @@ def evaluate_few_shot_learning(resources, threshold,
                 continue
 
             prefix = folder_to_prefix[folder]
-            if "v2hybrid" in v_type.lower() or "Hybrid v2" in v_type:
-                var_name = f"{prefix} (Hybrid v2)"
-            elif "Hybrid" in v_type:
-                var_name = f"{prefix} (Hybrid v1)"
-            elif "Two-Step" in v_type:
-                var_name = f"{prefix} (Two-Step)"
-            elif "yolo" in v_type.lower():
-                var_name = f"{prefix} (YOLO)"
-            else:
-                var_name = f"{prefix} (Standard)"
+            var_name = _variant_label_for_file(prefix, v_type)
 
             is_yolo = "YOLO" in var_name
             is_standard = var_name.endswith("(Standard)")
@@ -264,13 +257,14 @@ def evaluate_few_shot_learning(resources, threshold,
 
     def save_fs_csv(path):
         print(f"Saving {path}...")
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, 'w', encoding='utf-8', newline='') as f:
             fieldnames = ['Group', 'Variant']
             for std_key in ["Non-Standardized", "Standardized"]:
                 fieldnames += [f"nlp_{std_key}_{k}" for k in ["P", "R", "F1", "IoU"]]
             for m_key in ["overall", "exact_match"]:
                 fieldnames += [f"macro_{m_key}_{fn}_{metric}" for fn in st.MACRO_FIELDS for metric in ["MAE", "MAE_%"]]
-            fieldnames += _sem_fieldnames()
+            fieldnames += _sd_fieldnames()
 
             writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
@@ -286,16 +280,13 @@ def evaluate_few_shot_learning(resources, threshold,
                         for fn in st.MACRO_FIELDS:
                             for metric in ["MAE", "MAE_%"]:
                                 row[f"macro_{m_key}_{fn}_{metric}"] = res["macro"][m_key][f"{fn}_{metric}"]
-                                row[f"macro_{m_key}_{fn}_{metric}_sem"] = res["macro"][m_key][f"{fn}_{metric}_sem"]
-                    for std_key in ["Non-Standardized", "Standardized"]:
-                        for k in NLP_KEYS:
-                            row[f"nlp_{std_key}_{k}_sem"] = res["nlp"][std_key][f"{k}_sem"]
+                                row[f"macro_{m_key}_{fn}_{metric}_sd"] = res["macro"][m_key].get(f"{fn}_{metric}_sd", "")
                     writer.writerow(row)
 
     if updated_fs:
         save_fs_csv(fs_csv_path)
 
-    # --- Charts (few-shot style only) ---
+    # --- Charts (few-shot style, Version 1: clean dot-plots without error bars) ---
     nlp_dir = os.path.join(output_dir, "nlp_metrics")
     mae_dir = os.path.join(output_dir, "mae_metrics")
     for std_key, suffix in [("Standardized", "std"), ("Non-Standardized", "non_std")]:
@@ -347,6 +338,137 @@ def evaluate_few_shot_learning(resources, threshold,
 
 
 # ---------------------------------------------------------------------------
+# 1b) Per-recipe error distribution boxplots (Version 3)
+# ---------------------------------------------------------------------------
+def evaluate_error_boxplots(
+    threshold,
+    base_dir="data/prediction",
+    folders=None,
+    folder_to_prefix=None,
+    output_dir=None,
+    csv_suffix="",
+    run_label="Normal files",
+    optuna_strategy="piecewise_all5",
+    strategies=None,
+):
+    """
+    Collect per-recipe absolute errors (reusing the same prediction-file and
+    Optuna-scalar discovery logic as evaluate_few_shot_learning), cache them to
+    JSON, and generate per-recipe error boxplots for each example count and subset.
+
+    Does NOT load SentenceTransformer (only macronutrient errors are computed).
+    """
+    if folders is None:
+        folders = ["one_example", "five_example", "ten_example"]
+    if folder_to_prefix is None:
+        folder_to_prefix = {"one_example": "1 Example", "five_example": "5 Examples", "ten_example": "10 Examples"}
+    if output_dir is None:
+        output_dir = os.path.join("data/evaluation", "few_shot_metrics", "error_boxplots")
+    if strategies is None:
+        strategies = ['Standard', 'Standard Optuna', 'Two-Step', 'Two-Step Optuna', 'YOLO', 'YOLO Optuna']
+
+    print(f"\n{'=' * 70}\nGENERATING PER-RECIPE ERROR BOXPLOTS ({run_label})\n{'=' * 70}")
+
+    cache_path = os.path.join(
+        "data/evaluation", f"per_recipe_errors{csv_suffix}_{optuna_strategy}.json"
+    )
+    errors_by_group = {g: {} for g in st.GROUPS}
+    if os.path.exists(cache_path):
+        try:
+            with open(cache_path, 'r', encoding='utf-8') as f:
+                errors_by_group = json.load(f)
+            print(f"Loaded per-recipe error cache from {cache_path}")
+        except (json.JSONDecodeError, ValueError) as e:
+            print(f"[!] Corrupted per-recipe error cache ({e}), recreating.")
+            errors_by_group = {g: {} for g in st.GROUPS}
+
+    for g in st.GROUPS:
+        errors_by_group.setdefault(g, {})
+
+    updated = False
+
+    for folder in folders:
+        folder_path = os.path.join(base_dir, folder)
+        if not os.path.exists(folder_path):
+            continue
+
+        prefix = folder_to_prefix[folder]
+        for filename in sorted(os.listdir(folder_path)):
+            if not filename.endswith('.json') or 'optuna' in filename.lower():
+                continue
+
+            g, v_type = parse_model_name(filename)
+            if g not in st.GROUPS:
+                continue
+
+            var_name = _variant_label_for_file(prefix, v_type)
+            is_yolo = var_name.endswith("(YOLO)")
+            is_standard = var_name.endswith("(Standard)")
+            is_twostep = var_name.endswith("(Two-Step)")
+
+            if not (is_yolo or is_standard or is_twostep):
+                continue
+
+            optuna_variant = "YOLO Optuna" if is_yolo else ("Two-Step Optuna" if is_twostep else "Standard Optuna")
+            var_name_optuna = f"{prefix} ({optuna_variant})"
+            pred_path = os.path.join(folder_path, filename)
+
+            if var_name not in errors_by_group[g]:
+                try:
+                    ev = Nutrition5kEvaluator(pred_path, None, None, None, threshold)
+                    ev.evaluate_macronutrients()
+                    errors_by_group[g][var_name] = ev.per_recipe_errors
+                    updated = True
+                except Exception as e:
+                    print(f"[!] Boxplot error (base) in {pred_path}: {e}")
+
+            if var_name_optuna not in errors_by_group[g]:
+                try:
+                    optuna_scalars, summary_path = _load_optuna_scalars_for_model(
+                        folder, filename, optuna_strategy
+                    )
+                    if optuna_scalars:
+                        ev_opt = Nutrition5kEvaluator(
+                            pred_path, None, None, None, threshold,
+                            optuna_scalars=optuna_scalars,
+                        )
+                        ev_opt.evaluate_macronutrients()
+                        errors_by_group[g][var_name_optuna] = ev_opt.per_recipe_errors
+                        updated = True
+                    else:
+                        print(f"[!] Boxplot: optuna scalars not found for {filename} in {summary_path}")
+                except Exception as e:
+                    print(f"[!] Boxplot error (Optuna) in {pred_path}: {e}")
+
+    if updated:
+        os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
+        with open(cache_path, 'w', encoding='utf-8') as f:
+            json.dump(errors_by_group, f)
+        print(f"Saved per-recipe error cache to {cache_path}")
+
+    os.makedirs(output_dir, exist_ok=True)
+    for example_label in st.EXAMPLES:
+        for subset, plot_baseline in [("overall", True), ("exact_match", False)]:
+            # 1) Linear scale (IQR + whiskers + median + mean, no extreme fliers squashing boxes)
+            plots.plot_error_boxplots(
+                errors_by_group, output_dir, example_label,
+                subset=subset, strategies=strategies,
+                plot_baseline=plot_baseline, show_fliers=False, symlog=False,
+                title_prefix=f"Error Distribution ({run_label})",
+            )
+            # 2) Symlog scale (full distribution including outliers and exact 0 errors)
+            plots.plot_error_boxplots(
+                errors_by_group, output_dir, example_label,
+                subset=subset, strategies=strategies,
+                plot_baseline=plot_baseline, show_fliers=True, symlog=True,
+                title_prefix=f"Error Distribution ({run_label})",
+            )
+
+    print(f"Error boxplots saved in {output_dir}")
+    return errors_by_group
+
+
+# ---------------------------------------------------------------------------
 # 2) Optuna strategy comparison (dot-plot, few-shot style)
 # ---------------------------------------------------------------------------
 def evaluate_optuna_strategy_comparison(resources, threshold,
@@ -377,9 +499,10 @@ def evaluate_optuna_strategy_comparison(resources, threshold,
             print(f"[!] Corrupted cache ({e}), it will be recreated.")
             results = {g: {} for g in st.GROUPS}
 
-    # Old caches without uncertainty (SEM): drop the entries so they are re-evaluated.
+
+    # Old caches without macro dispersion (SD): drop entries so they are re-evaluated.
     for _g in list(results):
-        for _k in [k for k, v in results[_g].items() if not _entry_has_sem(v)]:
+        for _k in [k for k, v in results[_g].items() if not _entry_has_sd(v)]:
             del results[_g][_k]
 
     updated = False
@@ -390,9 +513,6 @@ def evaluate_optuna_strategy_comparison(resources, threshold,
         if not os.path.exists(pred_folder):
             print(f"[!] Predictions folder not found: {pred_folder}")
             continue
-
-        # Local cache of the Optuna summaries for this folder
-        _optuna_cache = {}
 
         for filename in sorted(os.listdir(pred_folder)):
             if not filename.endswith('.json') or 'optuna' in filename.lower():
@@ -555,12 +675,12 @@ def evaluate_threshold_study(resources, pred_json_paths,
     updated = False
     for pred_path in pred_json_paths:
         model_name = os.path.basename(pred_path).replace('test_predictions_nutrition5k_', '').replace('.json', '')
-        if model_name in threshold_study_results and "F1_sem" in threshold_study_results[model_name]:
+        if model_name in threshold_study_results :
             continue
 
         print(f"Computing threshold study for missing model: {model_name}...")
         updated = True
-        threshold_study_results[model_name] = {'F1': [], 'IoU': [], 'F1_sem': [], 'IoU_sem': []}
+        threshold_study_results[model_name] = {'F1': [], 'IoU': []}
 
         try:
             evaluator = Nutrition5kEvaluator(pred_path, resources.nlp_model, resources.vocabulary, resources.vocab_embeddings, threshold=1.0)
@@ -570,10 +690,8 @@ def evaluate_threshold_study(resources, pred_json_paths,
                 if nlp_res and "Standardized" in nlp_res:
                     threshold_study_results[model_name]['F1'].append(nlp_res["Standardized"]["F1"])
                     threshold_study_results[model_name]['IoU'].append(nlp_res["Standardized"]["IoU"])
-                    threshold_study_results[model_name]['F1_sem'].append(nlp_res["Standardized"]["F1_sem"])
-                    threshold_study_results[model_name]['IoU_sem'].append(nlp_res["Standardized"]["IoU_sem"])
                 else:
-                    for _k in ('F1', 'IoU', 'F1_sem', 'IoU_sem'):
+                    for _k in ('F1', 'IoU'):
                         threshold_study_results[model_name][_k].append(0.0)
         except Exception as e:
             print(f"[!] Error during the threshold study of file {pred_path}: {e}")
@@ -591,23 +709,21 @@ def evaluate_threshold_study(resources, pred_json_paths,
 # 4) Per-model evaluation (one_example): feeds the NLP metrics plot
 #    (bar chart) and the summary tables. Uses the same CSV cache
 #    (nlp_evaluation.csv): if a model is already present it is not
-#    recomputed, so the NLP model may never be
-#    loaded.
+#    recomputed, so the NLP model may never be loaded.
 # ---------------------------------------------------------------------------
 def evaluate_single_run_models(resources, threshold, pred_json_paths, eval_csv_path, similarity_dir=None, optuna_strategy="linear_all5"):
     all_nlp_results = {}
     all_macro_results = {}
 
-    if os.path.exists(eval_csv_path) and not _csv_has_sem(eval_csv_path):
-        print(f"[INFO] {eval_csv_path} has no uncertainty columns: models will be re-evaluated.")
+    if os.path.exists(eval_csv_path) and not _csv_has_sd(eval_csv_path):
+        print(f"[INFO] {eval_csv_path} has no macro *_sd columns: models will be re-evaluated.")
     elif os.path.exists(eval_csv_path):
         print(f"Loading existing evaluation results from {eval_csv_path}...")
         with open(eval_csv_path, 'r', encoding='utf-8') as f:
             for row in csv.DictReader(f):
                 m_name = row['model_name']
                 all_nlp_results[m_name] = {
-                    sk: {**{k: float(row[f"nlp_{sk}_{k}"]) for k in NLP_KEYS},
-                         **{f"{k}_sem": float(row[f"nlp_{sk}_{k}_sem"]) for k in NLP_KEYS}}
+                    sk: {k: float(row[f"nlp_{sk}_{k}"]) for k in NLP_KEYS}
                     for sk in ["Non-Standardized", "Standardized"]
                 }
                 all_macro_results[m_name] = {"overall": {}, "exact_match": {}}
@@ -615,8 +731,10 @@ def evaluate_single_run_models(resources, threshold, pred_json_paths, eval_csv_p
                     for m_key in ["overall", "exact_match"]:
                         all_macro_results[m_name][m_key][f"{fn}_MAE"] = float(row[f"macro_{m_key}_{fn}_MAE"])
                         all_macro_results[m_name][m_key][f"{fn}_MAE_%"] = float(row[f"macro_{m_key}_{fn}_MAE_%"])
-                        all_macro_results[m_name][m_key][f"{fn}_MAE_sem"] = float(row[f"macro_{m_key}_{fn}_MAE_sem"])
-                        all_macro_results[m_name][m_key][f"{fn}_MAE_%_sem"] = float(row[f"macro_{m_key}_{fn}_MAE_%_sem"])
+                        for _sfx in ("MAE", "MAE_%"):
+                            _v = row.get(f"macro_{m_key}_{fn}_{_sfx}_sd")
+                            if _v:
+                                all_macro_results[m_name][m_key][f"{fn}_{_sfx}_sd"] = float(_v)
 
     updated = False
 
@@ -683,7 +801,7 @@ def evaluate_single_run_models(resources, threshold, pred_json_paths, eval_csv_p
             for m_key in ["overall", "exact_match"]:
                 for fn in st.MACRO_FIELDS:
                     fieldnames += [f"macro_{m_key}_{fn}_MAE", f"macro_{m_key}_{fn}_MAE_%"]
-            fieldnames += _sem_fieldnames()
+            fieldnames += _sd_fieldnames()
 
             writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
@@ -698,11 +816,8 @@ def evaluate_single_run_models(resources, threshold, pred_json_paths, eval_csv_p
                     for fn in st.MACRO_FIELDS:
                         row[f"macro_{m_key}_{fn}_MAE"] = all_macro_results[m_name][m_key][f"{fn}_MAE"]
                         row[f"macro_{m_key}_{fn}_MAE_%"] = all_macro_results[m_name][m_key][f"{fn}_MAE_%"]
-                        row[f"macro_{m_key}_{fn}_MAE_sem"] = all_macro_results[m_name][m_key][f"{fn}_MAE_sem"]
-                        row[f"macro_{m_key}_{fn}_MAE_%_sem"] = all_macro_results[m_name][m_key][f"{fn}_MAE_%_sem"]
-                for std_key in ["Non-Standardized", "Standardized"]:
-                    for k in NLP_KEYS:
-                        row[f"nlp_{std_key}_{k}_sem"] = all_nlp_results[m_name][std_key][f"{k}_sem"]
+                        row[f"macro_{m_key}_{fn}_MAE_sd"] = all_macro_results[m_name][m_key].get(f"{fn}_MAE_sd", "")
+                        row[f"macro_{m_key}_{fn}_MAE_%_sd"] = all_macro_results[m_name][m_key].get(f"{fn}_MAE_%_sd", "")
                 writer.writerow(row)
 
     return all_nlp_results, all_macro_results
@@ -738,28 +853,17 @@ def evaluate_prompting_technique_comparison(few_shot_results: dict, output_dir: 
 def evaluate_all_strategies_combined(resources, threshold, output_dir, optuna_strategy="linear_all5"):
     """
     Reads the CSVs produced by evaluate_few_shot_learning (normal and semantic_matching) and generates
-    8 combined charts (same structure as the prompting_comparison charts)
-    combining the 8 strategies:
-      Standard / Two-Step / YOLO, each with and without Optuna (normal files)
-      Standard Matching / Standard Optuna Matching /             (Semantic Matching files)
-      YOLO Matching / YOLO Optuna Matching
-
-    Legend: only the 4 base variants (without Optuna) plus the meaning of the lines
-    (solid = classic, dashed = Optuna). The lighter color indicates
-    Semantic Matching.
+    8 combined charts (same structure as the prompting_comparison charts).
     """
-    import os
     import csv as _csv
     import matplotlib
     matplotlib.use('Agg')
-    from . import style as st
     from .plots import plot_yolo_optuna_metrics
 
     base_eval_dir = "data/evaluation"
     csv_normal = os.path.join(base_eval_dir, f"few_shot_evaluation_{optuna_strategy}.csv")
     csv_semantic_matching = os.path.join(base_eval_dir, f"few_shot_evaluation_semantic_matching_{optuna_strategy}.csv")
 
-    # Map from the CSV name to the strategy name in the result
     NORMAL_MAP = {
         'Standard':        'Standard',
         'Standard Optuna': 'Standard Optuna',
@@ -804,8 +908,8 @@ def evaluate_all_strategies_combined(resources, threshold, output_dir, optuna_st
                             col = f"macro_{subset}_{field}_{metric}"
                             if col in row and row[col]:
                                 macro[subset][f"{field}_{metric}"] = float(row[col])
-                            if f"{col}_sem" in row and row[f"{col}_sem"]:
-                                macro[subset][f"{field}_{metric}_sem"] = float(row[f"{col}_sem"])
+                            if f"{col}_sd" in row and row[f"{col}_sd"]:
+                                macro[subset][f"{field}_{metric}_sd"] = float(row[f"{col}_sd"])
 
                 all_results[g][key] = {"macro": macro}
 
@@ -826,8 +930,6 @@ def evaluate_all_strategies_combined(resources, threshold, output_dir, optuna_st
         'YOLO', 'YOLO Optuna',
         'YOLO Matching', 'YOLO Optuna Matching',
     ]
-    # The legend shows only the 4 base variants (without Optuna): the meaning of
-    # solid/dashed is explained by the line entries, the light color by Matching.
     legend_strats = ['Standard', 'Standard Matching', 'Two-Step', 'Two-Step Matching', 'YOLO', 'YOLO Matching']
 
     specs = [

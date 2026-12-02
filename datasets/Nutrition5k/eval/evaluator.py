@@ -11,13 +11,21 @@ import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
 
 
-def _sem(values) -> float:
-    """Standard error of the mean (sample std, ddof=1, divided by sqrt(n)).
-    It measures the dispersion of the per-sample errors around their mean."""
-    n = len(values)
+def _sample_sd(values) -> float:
+    """Sample standard deviation (ddof=1) of per-recipe errors/scores.
+    Measures the dispersion of per-recipe values around their mean."""
+    if len(values) < 2:
+        return 0.0
+    return statistics.stdev(values)
+
+
+def _error_sd(errors) -> float:
+    """Dispersion computed directly on the per-recipe errors (not centred
+    on the MAE): sqrt(sum(e_i^2) / (n-1))."""
+    n = len(errors)
     if n < 2:
         return 0.0
-    return statistics.stdev(values) / (n ** 0.5)
+    return (sum(e * e for e in errors) / (n - 1)) ** 0.5
 
 
 class Nutrition5kEvaluator:
@@ -32,6 +40,7 @@ class Nutrition5kEvaluator:
 
         self.predictions = self._load_json(self.pred_path)
         self.similarity_log = []
+        self.per_recipe_errors = None
 
     def _load_json(self, path: str) -> list:
         if not os.path.exists(path):
@@ -132,8 +141,6 @@ class Nutrition5kEvaluator:
 
         def _pack(key):
             out = {k: v / valid_items for k, v in sums[key].items()}
-            # uncertainty = SEM of the per-recipe scores
-            out.update({f"{k}_sem": _sem(per_item[key][k]) for k in sums[key]})
             return out
 
         return {"Non-Standardized": _pack("non_std"), "Standardized": _pack("std")}
@@ -289,17 +296,23 @@ class Nutrition5kEvaluator:
                 groundtruth_values_exact[field].append(gt_vals_ex[field])
                 err_values_exact[field].append(abs(pred_vals_ex[field] - gt_vals_ex[field]))
 
+        # Keep per-recipe absolute errors available for distribution plots (boxplots)
+        self.per_recipe_errors = {
+            "overall": {field: list(err_values[field]) for field in DATA_FIELDNAMES},
+            "exact_match": {field: list(err_values_exact[field]) for field in DATA_FIELDNAMES},
+        }
+
         output_stats = {"overall": {}, "exact_match": {}}
         for field in DATA_FIELDNAMES:
-            mean_err = statistics.mean(err_values[field])
-            mean_gt = statistics.mean(groundtruth_values[field])
+            mean_err = statistics.mean(err_values[field]) if err_values[field] else 0.0
+            mean_gt = statistics.mean(groundtruth_values[field]) if groundtruth_values[field] else 0.0
             output_stats["overall"][f"{field}_MAE"] = mean_err
             output_stats["overall"][f"{field}_MAE_%"] = (100 * mean_err / mean_gt) if mean_gt > 0 else 0.0
-            # Uncertainty: SEM of the per-recipe absolute errors (vs. the ground truth);
+            # Dispersion: sample SD (ddof=1) of the per-recipe absolute errors;
             # for the % version it is rescaled by the same mean ground truth.
-            sem_err = _sem(err_values[field])
-            output_stats["overall"][f"{field}_MAE_sem"] = sem_err
-            output_stats["overall"][f"{field}_MAE_%_sem"] = (100 * sem_err / mean_gt) if mean_gt > 0 else 0.0
+            sd_err = _error_sd(err_values[field])
+            output_stats["overall"][f"{field}_MAE_sd"] = sd_err
+            output_stats["overall"][f"{field}_MAE_%_sd"] = (100 * sd_err / mean_gt) if mean_gt > 0 else 0.0
 
             if len(err_values_exact[field]) > 0:
                 mean_err_ex = statistics.mean(err_values_exact[field])
@@ -309,9 +322,9 @@ class Nutrition5kEvaluator:
                 mean_gt_ex = 0.0
             output_stats["exact_match"][f"{field}_MAE"] = mean_err_ex
             output_stats["exact_match"][f"{field}_MAE_%"] = (100 * mean_err_ex / mean_gt_ex) if mean_gt_ex > 0 else 0.0
-            sem_ex = _sem(err_values_exact[field])
-            output_stats["exact_match"][f"{field}_MAE_sem"] = sem_ex
-            output_stats["exact_match"][f"{field}_MAE_%_sem"] = (100 * sem_ex / mean_gt_ex) if mean_gt_ex > 0 else 0.0
+            sd_ex = _error_sd(err_values_exact[field])
+            output_stats["exact_match"][f"{field}_MAE_sd"] = sd_ex
+            output_stats["exact_match"][f"{field}_MAE_%_sd"] = (100 * sd_ex / mean_gt_ex) if mean_gt_ex > 0 else 0.0
 
         return output_stats
 

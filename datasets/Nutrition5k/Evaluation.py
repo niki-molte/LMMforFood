@@ -1,26 +1,22 @@
 """
-main.py
-=======
+Evaluation.py
+=============
 CLI entry point.
 
 Generates:
-  - summary TABLES on the terminal (per-model and few-shot)
+  - summary TABLES on the terminal (per-model and few-shot, reporting MAE±SD)
   - the THRESHOLD study
-  - the FEW-SHOT plots (NLP + Macro), for both the "normal" and the "semantic_matching"
-    files, always including the overall / exact_match variants
-  - the Optuna strategy comparison (with the per-strategy TABLES) and
-    the YOLO vs YOLO Optuna comparison
+  - the FEW-SHOT plots (NLP + Macro, clean dot-plots without error bars), for both
+    the "normal" and the "semantic_matching" files, always including the overall /
+    exact_match variants
+  - per-recipe error distribution BOXPLOTS (linear IQR + symlog full with outliers)
+  - the Optuna strategy comparison (with the per-strategy TABLES)
+  - the combined strategies plots and Optuna piecewise threshold plots
 
 IMPORTANT: if all the caches (CSV/JSON) are already present on disk, no
 recomputation is performed and the NLP model (SentenceTransformer) is not
 even loaded: loading is lazy (see eval/resources.py) and only happens at the
 first evaluation that is actually needed.
-
-NOTE ON ROBUSTNESS: each step is wrapped in a try/except. If a step fails
-(e.g. missing file, corrupted cache), the full error is printed but the
-following steps still run, so that a problem in the Semantic Matching few-shot step, for
-example, never prevents the Optuna strategy comparison (and its tables) from
-being executed.
 """
 import os
 import argparse
@@ -112,66 +108,94 @@ def main():
         resources, PRED_JSON_PATHS, thresholds, THRESHOLD_DIR,
     )
 
-    # --- 3) Few-shot (1, 5, 10 examples): NLP + Macro, overall and exact_match ---
+    # --- 3) Few-shot (1, 5, 10 examples): NLP + Macro, overall and exact_match + Boxplots ---
     fs_results_normal = None
     fs_results_semantic_matching = None
 
     if run_normal:
+        normal_folders = ["one_example", "five_example", "ten_example"]
+        normal_prefix = {"one_example": "1 Example", "five_example": "5 Examples", "ten_example": "10 Examples"}
         fs_results_normal = run_step(
             "Few-shot (normal files)",
             runners.evaluate_few_shot_learning,
             resources, THRESHOLD, few_shot_variants,
-            folders=["one_example", "five_example", "ten_example"],
-            folder_to_prefix={"one_example": "1 Example", "five_example": "5 Examples", "ten_example": "10 Examples"},
+            folders=normal_folders,
+            folder_to_prefix=normal_prefix,
             output_dir=os.path.join(OUTPUT_DIR, "few_shot_metrics"),
             csv_suffix="", run_label="Normal files: 1, 5, 10 Examples",
             optuna_strategy=args.optuna_strategy,
         )
+        run_step(
+            "Per-recipe error boxplots (normal files)",
+            runners.evaluate_error_boxplots,
+            THRESHOLD,
+            folders=normal_folders,
+            folder_to_prefix=normal_prefix,
+            output_dir=os.path.join(OUTPUT_DIR, "few_shot_metrics", "error_boxplots"),
+            csv_suffix="", run_label="Normal files",
+            optuna_strategy=args.optuna_strategy,
+        )
 
     if run_semantic_matching:
+        sem_folders = ["one_example_semantic_matching", "five_example_semantic_matching", "ten_example_semantic_matching"]
+        sem_prefix = {
+            "one_example_semantic_matching": "1 Example",
+            "five_example_semantic_matching": "5 Examples",
+            "ten_example_semantic_matching": "10 Examples",
+        }
         fs_results_semantic_matching = run_step(
             "Few-shot (Semantic Matching files)",
             runners.evaluate_few_shot_learning,
             resources, THRESHOLD, few_shot_variants,
-            folders=["one_example_semantic_matching", "five_example_semantic_matching", "ten_example_semantic_matching"],
-            folder_to_prefix={"one_example_semantic_matching": "1 Example", "five_example_semantic_matching": "5 Examples",
-                              "ten_example_semantic_matching": "10 Examples"},
+            folders=sem_folders,
+            folder_to_prefix=sem_prefix,
             output_dir=os.path.join(OUTPUT_DIR, "few_shot_metrics_semantic_matching"),
             csv_suffix="_semantic_matching", run_label="Semantic Matching files: 1, 5, 10 Examples",
             optuna_strategy=args.optuna_strategy,
         )
+        run_step(
+            "Per-recipe error boxplots (Semantic Matching files)",
+            runners.evaluate_error_boxplots,
+            THRESHOLD,
+            folders=sem_folders,
+            folder_to_prefix=sem_prefix,
+            output_dir=os.path.join(OUTPUT_DIR, "few_shot_metrics_semantic_matching", "error_boxplots"),
+            csv_suffix="_semantic_matching", run_label="Semantic Matching files",
+            optuna_strategy=args.optuna_strategy,
+        )
 
-        # --- 4) Optuna strategy comparison: Standard / Standard Optuna / YOLO / YOLO Optuna
-        #        One table per strategy, on both normal and Semantic Matching files.
+    # --- 4) Optuna strategy comparison: Standard / Two-Step / YOLO (with/without Optuna)
+    if args.optuna_comparison_mode in ("non_semantic_matching", "both"):
         run_step(
             "Optuna strategy comparison (normal files)",
             runners.evaluate_optuna_strategy_comparison,
             resources, THRESHOLD, semantic_matching=False,
         )
+    if args.optuna_comparison_mode in ("semantic_matching", "both"):
         run_step(
             "Optuna strategy comparison (Semantic Matching files)",
             runners.evaluate_optuna_strategy_comparison,
             resources, THRESHOLD, semantic_matching=True,
         )
 
-        # --- 5) Overall combined plot ---
-        run_step(
-            "Combined Strategies Plot Generation (All-in-One)",
-            runners.evaluate_all_strategies_combined,
-            resources, THRESHOLD,
-            output_dir=os.path.join(OUTPUT_DIR, "combined_plots"),
-            optuna_strategy=args.optuna_strategy
-        )
+    # --- 5) Overall combined plot ---
+    run_step(
+        "Combined Strategies Plot Generation (All-in-One)",
+        runners.evaluate_all_strategies_combined,
+        resources, THRESHOLD,
+        output_dir=os.path.join(OUTPUT_DIR, "combined_plots"),
+        optuna_strategy=args.optuna_strategy
+    )
 
-        # --- 6) Piecewise thresholds chosen by Optuna ---
-        run_step(
-            "Piecewise Optuna thresholds plots",
-            runners.evaluate_piecewise_thresholds,
-            output_dir=os.path.join(OUTPUT_DIR, "few_shot_metrics", "piecewise_thresholds"),
-        )
+    # --- 6) Piecewise thresholds chosen by Optuna ---
+    run_step(
+        "Piecewise Optuna thresholds plots",
+        runners.evaluate_piecewise_thresholds,
+        output_dir=os.path.join(OUTPUT_DIR, "few_shot_metrics", "piecewise_thresholds"),
+    )
 
-        print(f"\nAll steps have been executed (see above for any failed steps). "
-              f"Output in: {OUTPUT_DIR}")
+    print(f"\nAll steps have been executed (see above for any failed steps). "
+          f"Output in: {OUTPUT_DIR}")
 
 
 if __name__ == "__main__":

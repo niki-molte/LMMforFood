@@ -123,6 +123,10 @@ FIELD_LABELS_IT = {
     'calories': 'Calories', 'mass': 'Mass', 'fat': 'Fat',
     'carbohydrates': 'Carbohydrates', 'protein': 'Protein',
 }
+FIELD_UNITS = {
+    'calories': 'kcal', 'mass': 'g', 'fat': 'g',
+    'carbohydrates': 'g', 'protein': 'g',
+}
 METRIC_LABELS_IT = {'P': 'Precision', 'R': 'Recall', 'F1': 'F1-score', 'IoU': 'IoU'}
 STD_KEY_IT = {'Standardized': 'Standardized', 'Non-Standardized': 'Non-Standardized'}
 
